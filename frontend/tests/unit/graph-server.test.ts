@@ -354,4 +354,75 @@ describe('GraphServer', () => {
             expect(mockFetch).toHaveBeenCalledWith('http://localhost:8000/get_ping');
         });
     });
+
+    describe('authentication token', () => {
+        let authedServer: typeof GraphServer;
+        const token = 'test-secret-token';
+
+        beforeEach(() => {
+            mockFetch.mockImplementation(() =>
+                Promise.resolve({
+                    ok: true,
+                    json: () => Promise.resolve({status: 'ok'})
+                })
+            );
+            authedServer = new GraphServer(
+                8000,
+                JSON.stringify({session_id: 'session-123'}),
+                token
+            );
+        });
+
+        it('should send X-Graph-Server-Token header on query', async () => {
+            await authedServer.query('');
+            expect(mockFetch).toHaveBeenCalledWith(
+                'http://localhost:8000/post_query',
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Graph-Server-Token': token,
+                    },
+                    body: JSON.stringify({
+                        query: '',
+                        params: authedServer.params,
+                    }),
+                }
+            );
+        });
+
+        it('should send X-Graph-Server-Token header on nodeExpansion', async () => {
+            const node = new GraphNode({
+                identifier: 'node1',
+                labels: ['Person'],
+                key_property_names: [],
+                properties: {}
+            });
+            await authedServer.nodeExpansion(node, 'OUTGOING', undefined, []);
+            expect(mockFetch).toHaveBeenCalledWith(
+                'http://localhost:8000/post_node_expansion',
+                expect.objectContaining({
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Graph-Server-Token': token,
+                    },
+                })
+            );
+        });
+
+        it('should send X-Graph-Server-Token header on ping', async () => {
+            console.log = jest.fn();
+            await authedServer.ping();
+            expect(mockFetch).toHaveBeenCalledWith(
+                'http://localhost:8000/get_ping',
+                {
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Graph-Server-Token': token,
+                    },
+                }
+            );
+        });
+    });
 });

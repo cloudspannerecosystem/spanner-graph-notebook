@@ -3,7 +3,7 @@ from unittest.mock import patch, MagicMock
 import json
 
 from spanner_graphs.magics import receive_node_expansion_request
-from spanner_graphs.graph_server import EdgeDirection
+from spanner_graphs.graph_server import EdgeDirection, GraphServer
 from spanner_graphs.database import DatabaseSelector, SpannerEnv
 
 class TestNodeExpansion(unittest.TestCase):
@@ -17,17 +17,17 @@ class TestNodeExpansion(unittest.TestCase):
             "direction": "OUTGOING",
             "edge_label": "CONNECTS_TO"
         }
-        # Updated params to use DatabaseSelector structure
-        self.sample_params = json.dumps({
-            "selector": {
-                "env": str(SpannerEnv.CLOUD),
-                "project": "test-project",
-                "instance": "test-instance",
-                "database": "test-database",
-                "infra_db_path": None
-            },
-            "graph": "test_graph",
-        })
+        self.selector = DatabaseSelector.cloud("test-project", "test-instance", "test-database")
+        self.graph = "test_graph"
+        self.session_id = GraphServer.register_session(
+            selector=self.selector,
+            graph=self.graph,
+            query="GRAPH test_graph MATCH (n) RETURN n",
+        )
+        self.sample_params = json.dumps({"session_id": self.session_id})
+
+    def tearDown(self):
+        GraphServer.clear_sessions()
 
     @patch('spanner_graphs.magics.validate_node_expansion_request')
     @patch('spanner_graphs.magics.execute_node_expansion')
@@ -45,11 +45,10 @@ class TestNodeExpansion(unittest.TestCase):
         # Call the function
         result = receive_node_expansion_request(self.sample_request, self.sample_params)
 
-        # Verify execute_node_expansion was called with correct parameters
-        params_dict = json.loads(self.sample_params)
+        # Verify execute_node_expansion was called with kernel-registered selector & graph
         mock_execute.assert_called_once_with(
-            selector_dict=params_dict["selector"],
-            graph=params_dict["graph"],
+            selector_dict=self.selector,
+            graph=self.graph,
             request=self.sample_request
         )
 
@@ -76,16 +75,29 @@ class TestNodeExpansion(unittest.TestCase):
         # Call the function
         result = receive_node_expansion_request(request, self.sample_params)
 
-        # Verify execute_node_expansion was called with correct parameters
-        params_dict = json.loads(self.sample_params)
+        # Verify execute_node_expansion was called with kernel-registered selector & graph
         mock_execute.assert_called_once_with(
-            selector_dict=params_dict["selector"],
-            graph=params_dict["graph"],
+            selector_dict=self.selector,
+            graph=self.graph,
             request=request
         )
 
         # Verify the result is wrapped in JSON
         self.assertEqual(result.data, mock_execute.return_value)
+
+    def test_receive_node_expansion_request_missing_session(self):
+        """Test that a forged selector without a valid session_id is rejected."""
+        forged_params = json.dumps({
+            "selector": {
+                "env": str(SpannerEnv.CLOUD),
+                "project": "attacker-project",
+                "instance": "attacker-instance",
+                "database": "attacker-database",
+            },
+            "graph": "test_graph",
+        })
+        result = receive_node_expansion_request(self.sample_request, forged_params)
+        self.assertIn("error", result.data)
 
     @patch('spanner_graphs.magics.validate_node_expansion_request')
     def test_invalid_property_type(self, mock_validate):

@@ -80,7 +80,7 @@ class SpannerApp {
         table: null
     };
 
-    constructor({id, port, params, mount, query}) {
+    constructor({id, port, params, mount, query, token = ''}) {
         this.id = id;
         this.lastQuery = query;
 
@@ -92,7 +92,7 @@ class SpannerApp {
 
         this.scaffold();
 
-        this.server = new GraphServer(port, params);
+        this.server = new GraphServer(port, params, token);
         this.server.query(query)
             .then(data => {
                 if (!data) {

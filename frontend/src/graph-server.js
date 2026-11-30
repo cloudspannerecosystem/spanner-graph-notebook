@@ -39,6 +39,12 @@ class GraphServer {
     params = null;
 
     /**
+     * Per-session secret token used to authenticate requests to the local GraphServer.
+     * @type {string}
+     */
+    token = '';
+
+    /**
      * The allowed property types for node expansion
      * @type {Set<string>}
      */
@@ -66,7 +72,7 @@ class GraphServer {
         }
     }
 
-    constructor(port, params) {
+    constructor(port, params, token = '') {
         if (isColab()) {
             this.port = undefined;
         } else {
@@ -82,7 +88,18 @@ class GraphServer {
 
             this.port = numericalPort;
         }
-        this.params = params
+        this.params = params;
+        this.token = token || '';
+    }
+
+    _buildHeaders() {
+        if (!this.token) {
+            return undefined;
+        }
+        return {
+            'Content-Type': 'application/json',
+            'X-Graph-Server-Token': this.token,
+        };
     }
 
     /**
@@ -141,13 +158,19 @@ class GraphServer {
                 .finally(() => this.isFetching = false);
         }
 
-        return fetch(this.buildRoute(this.endpoints.postNodeExpansion), {
+        const fetchOptions = {
             method: 'POST',
             body: JSON.stringify({
                 params: this.params,
                 request
             })
-        })
+        };
+        const headers = this._buildHeaders();
+        if (headers) {
+            fetchOptions.headers = headers;
+        }
+
+        return fetch(this.buildRoute(this.endpoints.postNodeExpansion), fetchOptions)
             .then(response => {
                 if (!response.ok) {
                     throw new Error('Network response was not ok');
@@ -174,10 +197,16 @@ class GraphServer {
                 .finally(() => this.isFetching = false);
         }
 
-        return fetch(this.buildRoute(this.endpoints.postQuery), {
+        const fetchOptions = {
             method: 'POST',
             body: JSON.stringify(request)
-        })
+        };
+        const headers = this._buildHeaders();
+        if (headers) {
+            fetchOptions.headers = headers;
+        }
+
+        return fetch(this.buildRoute(this.endpoints.postQuery), fetchOptions)
             .then(response => {
                 if (!response.ok) {
                     throw new Error('Network response was not ok');
@@ -191,7 +220,11 @@ class GraphServer {
     }
 
     ping() {
-        this.promise = fetch(this.buildRoute(this.endpoints.getPing))
+        const headers = this._buildHeaders();
+        const request = headers
+            ? fetch(this.buildRoute(this.endpoints.getPing), { headers })
+            : fetch(this.buildRoute(this.endpoints.getPing));
+        this.promise = request
             .then(response => {
                 if (!response.ok) {
                     throw new Error('Network response was not ok');
