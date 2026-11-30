@@ -87,12 +87,12 @@ def is_colab() -> bool:
         return False
 
 def receive_query_request(query: str, params: str):
-    params_dict = json.loads(params)
-    selector_dict = params_dict.get("selector")
-    if not selector_dict:
-        return JSON({"error": "Missing selector in params"})
     try:
-        return JSON(execute_query(selector_dict=selector_dict, query=query))
+        params_dict = json.loads(params)
+        session = GraphServer.get_session(params_dict.get("session_id"))
+        if not session:
+            return JSON({"error": "Invalid or missing session in params"})
+        return JSON(execute_query(selector_dict=session.selector, query=session.query))
     except Exception as e:
         return JSON({"error": str(e)})
 
@@ -107,8 +107,7 @@ def receive_node_expansion_request(request: dict, params_str: str):
             - direction: str - Direction of expansion ("INCOMING" or "OUTGOING")
             - edge_label: Optional[str] - Label of edges to filter by
         params_str: A JSON string containing connection parameters:
-            - selector: Dict - The DatabaseSelector object as a dict
-            - graph: str - Graph name
+            - session_id: str - Kernel-registered session identifier
 
     Returns:
         JSON: A JSON-serialized response containing either:
@@ -117,12 +116,11 @@ def receive_node_expansion_request(request: dict, params_str: str):
     """
     try:
         params_dict = json.loads(params_str)
-        selector_dict = params_dict.get("selector")
-        graph = params_dict.get("graph")
-        if not selector_dict:
-            return JSON({"error": "Missing selector in params"})
+        session = GraphServer.get_session(params_dict.get("session_id"))
+        if not session:
+            return JSON({"error": "Invalid or missing session in params"})
 
-        return JSON(execute_node_expansion(selector_dict=selector_dict, graph=graph, request=request))
+        return JSON(execute_node_expansion(selector_dict=session.selector, graph=session.graph, request=request))
     except BaseException as e:
         return JSON({"error": str(e)})
 
@@ -165,17 +163,22 @@ class NetworkVisualizationMagics(Magics):
             if match:
                 graph = match.group(1)
 
-        # Pack the selector and graph into the params to be sent to the GraphServer
-        params = {
-            "selector": self.selector,
-            "graph": graph
-        }
+        # Register the selector, graph, and query on the kernel side so the
+        # browser only passes an opaque session_id.
+        session_id = GraphServer.register_session(
+            selector=self.selector,
+            graph=graph,
+            query=self.cell,
+        )
+        params = {"session_id": session_id}
 
         # Generate the HTML content
         html_content = generate_visualization_html(
-            query=self.cell,
+            query="",
             port=GraphServer.port,
-            params=json.dumps(params, default=custom_json_serializer))
+            params=json.dumps(params),
+            token="" if is_colab() else GraphServer.auth_token,
+        )
 
         display(HTML(html_content))
 

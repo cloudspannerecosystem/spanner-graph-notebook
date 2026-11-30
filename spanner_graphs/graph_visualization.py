@@ -44,7 +44,7 @@ def _load_image(path: list[str]) -> str:
         with open(file_path, 'rb') as file:
             return base64.b64decode(file.read()).decode('utf-8')
 
-def generate_visualization_html(query: str, port: int, params: str):
+def generate_visualization_html(query: str, port: int, params: str, token: str = ""):
         # Get the directory of the current file (magics.py)
         current_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -80,6 +80,7 @@ def generate_visualization_html(query: str, port: int, params: str):
             query=query,
             params=params,
             port=port,
+            token=token,
             id=uuid.uuid4().hex # Prevent html/js selector collisions between cells
         )
 

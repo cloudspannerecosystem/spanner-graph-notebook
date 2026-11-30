@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import OrderedDict
+from dataclasses import dataclass
+import hmac
 import http.server
+import secrets
 import socketserver
 import json
 import threading
 from enum import Enum
 from typing import Union, Dict, Any
+from urllib.parse import urlsplit
 
 import requests
 import portpicker
@@ -26,6 +31,17 @@ import atexit
 from spanner_graphs.conversion import get_nodes_edges
 from spanner_graphs.exec_env import get_database_instance
 from spanner_graphs.database import DatabaseSelector, SpannerQueryResult, SpannerEnv
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_TOKEN_HEADER = "X-Graph-Server-Token"
+_MAX_SESSIONS = 256
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    selector: DatabaseSelector
+    graph: str = ""
+    query: str = ""
 
 # Supported types for a property
 PROPERTY_TYPE_SET = {
@@ -176,7 +192,7 @@ def validate_node_expansion_request(data) -> (list[NodePropertyForDataExploratio
     return validated_properties, direction
 
 def execute_node_expansion(
-    selector_dict: Dict[str, Any],
+    selector_dict: Union[DatabaseSelector, Dict[str, Any]],
     graph: str,
     request: dict) -> dict:
     """Execute a node expansion query to find connected nodes and edges.
@@ -233,7 +249,7 @@ def execute_node_expansion(
     return execute_query(selector_dict, query)
 
 def execute_query(
-    selector_dict: Dict[str, Any],
+    selector_dict: Union[DatabaseSelector, Dict[str, Any]],
     query: str,
 ) -> Dict[str, Any]:
     """Executes a query against a database and formats the result.
@@ -248,7 +264,13 @@ def execute_query(
         edges, and other data, or an 'error' key with a descriptive message.
     """
     try:
-        selector = dict_to_selector(selector_dict)
+        selector = (
+            selector_dict
+            if isinstance(selector_dict, DatabaseSelector)
+            else dict_to_selector(selector_dict)
+        )
+        if selector is None:
+            raise ValueError("Invalid database selector")
         db_instance = get_database_instance(selector)
 
         result: SpannerQueryResult = db_instance.execute_query(query)
@@ -292,7 +314,7 @@ def execute_query(
 
 class GraphServer:
     port = portpicker.pick_unused_port()
-    host = 'http://localhost'
+    host = 'http://127.0.0.1'
     url = f"{host}:{port}"
 
     endpoints = {
@@ -303,10 +325,40 @@ class GraphServer:
     }
 
     _server = None
+    _server_ready = threading.Event()
+    _server_stopped = threading.Event()
+    _sessions_lock = threading.Lock()
+    _sessions: "OrderedDict[str, SessionConfig]" = OrderedDict()
+    auth_token: str = ""
 
     @staticmethod
     def build_route(endpoint):
         return f"{GraphServer.url}{endpoint}"
+
+    @staticmethod
+    def register_session(
+        selector: DatabaseSelector, graph: str = "", query: str = ""
+    ) -> str:
+        session_id = secrets.token_urlsafe(32)
+        with GraphServer._sessions_lock:
+            GraphServer._sessions[session_id] = SessionConfig(
+                selector=selector, graph=graph, query=query
+            )
+            while len(GraphServer._sessions) > _MAX_SESSIONS:
+                GraphServer._sessions.popitem(last=False)
+        return session_id
+
+    @staticmethod
+    def get_session(session_id: Any) -> Union[SessionConfig, None]:
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        with GraphServer._sessions_lock:
+            return GraphServer._sessions.get(session_id)
+
+    @staticmethod
+    def clear_sessions():
+        with GraphServer._sessions_lock:
+            GraphServer._sessions.clear()
 
     @staticmethod
     def start_server():
@@ -316,22 +368,38 @@ class GraphServer:
             # Daemon threads automatically terminate when the main program exits
             daemon_threads = True
 
-        with ThreadedTCPServer(("", GraphServer.port), GraphServerHandler) as httpd:
-            GraphServer._server = httpd
-            print(f"Spanner Graph Notebook loaded")
-            GraphServer._server.serve_forever()
+        if not GraphServer.auth_token:
+            GraphServer.auth_token = secrets.token_urlsafe(32)
+
+        try:
+            with ThreadedTCPServer(("127.0.0.1", GraphServer.port), GraphServerHandler) as httpd:
+                GraphServer._server = httpd
+                GraphServer._server_ready.set()
+                print("Spanner Graph Notebook loaded")
+                httpd.serve_forever()
+        finally:
+            GraphServer._server = None
+            GraphServer._server_stopped.set()
 
     @staticmethod
     def init():
-        server_thread = threading.Thread(target=GraphServer.start_server)
+        GraphServer.auth_token = secrets.token_urlsafe(32)
+        GraphServer._server_ready.clear()
+        GraphServer._server_stopped.clear()
+        server_thread = threading.Thread(target=GraphServer.start_server, daemon=True)
         server_thread.start()
+        GraphServer._server_ready.wait(timeout=10.0)
         return server_thread
 
     @staticmethod
     def stop_server():
-        if GraphServer._server:
-            GraphServer._server.shutdown()
+        server = GraphServer._server
+        if server:
+            server.shutdown()
+            GraphServer._server_stopped.wait(timeout=5.0)
             print("Spanner Graph Notebook shutting down...")
+        GraphServer.auth_token = ""
+        GraphServer.clear_sessions()
 
     @staticmethod
     def set_port(port):
@@ -342,7 +410,9 @@ class GraphServer:
     @staticmethod
     def get_ping():
         route = GraphServer.build_route(GraphServer.endpoints["get_ping"])
-        response = requests.get(route)
+        response = requests.get(
+            route, headers={_TOKEN_HEADER: GraphServer.auth_token}
+        )
 
         if response.status_code == 200:
             return response.json()
@@ -353,7 +423,9 @@ class GraphServer:
     @staticmethod
     def post_ping(data):
         route = GraphServer.build_route(GraphServer.endpoints["post_ping"])
-        response = requests.post(route, json=data)
+        response = requests.post(
+            route, json=data, headers={_TOKEN_HEADER: GraphServer.auth_token}
+        )
 
         if response.status_code == 200:
             return response.json()
@@ -361,15 +433,43 @@ class GraphServer:
             print(f"Request failed with status code {response.status_code}")
             return False
 
-class GraphServerHandler(http.server.SimpleHTTPRequestHandler):
+class GraphServerHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def do_json_response(self, data):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
+    def _get_allowed_origin(self) -> Union[str, None]:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return None
+        origin = origin.strip()
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return None
+        if (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname in _LOOPBACK_HOSTS
+            and parsed.path == ""
+            and parsed.query == ""
+            and parsed.fragment == ""
+            and parsed.username is None
+            and parsed.password is None
+        ):
+            return origin
+        return None
+
+    def _is_authenticated(self) -> bool:
+        expected = GraphServer.auth_token
+        provided = self.headers.get(_TOKEN_HEADER, "")
+        return bool(expected) and hmac.compare_digest(provided, expected)
+
+    def do_json_response(self, data, status: int = 200):
+        self.send_response(status)
+        allowed_origin = self._get_allowed_origin()
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Content-type", "application/json")
-        self.send_header("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
 
@@ -379,15 +479,27 @@ class GraphServerHandler(http.server.SimpleHTTPRequestHandler):
     def do_data_response(self, data):
         self.do_json_response(data)
 
-    def do_error_response(self, message):
+    def do_error_response(self, message, status: int = 200):
         if isinstance(message, Exception):
             message = str(message)
-        self.do_json_response({'error': message})
+        self.do_json_response({'error': message}, status=status)
 
     def parse_post_data(self):
-        content_length = int(self.headers["Content-Length"])
+        content_length = int(self.headers.get("Content-Length", 0))
         post_data = self.rfile.read(content_length).decode("utf-8")
         return json.loads(post_data)
+
+    def _resolve_session(self, data: Dict[str, Any]) -> Union[SessionConfig, None]:
+        raw_params = data.get("params")
+        if isinstance(raw_params, str):
+            params = json.loads(raw_params)
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return None
+        if not isinstance(params, dict):
+            return None
+        return GraphServer.get_session(params.get("session_id"))
 
     def handle_get_ping(self):
         self.do_message_response("pong")
@@ -397,43 +509,73 @@ class GraphServerHandler(http.server.SimpleHTTPRequestHandler):
         self.do_data_response({"your_request": data})
 
     def handle_post_query(self):
-        data = self.parse_post_data()
-        params = json.loads(data["params"])
-        response = execute_query(
-            selector_dict=params["selector"],
-            query=data["query"]
-        )
-        self.do_data_response(response)
+        try:
+            data = self.parse_post_data()
+            session = self._resolve_session(data)
+            if session is None:
+                self.do_error_response("Invalid or missing session", status=403)
+                return
+            response = execute_query(
+                selector_dict=session.selector,
+                query=session.query
+            )
+            self.do_data_response(response)
+        except Exception as e:
+            self.do_error_response(e, status=400)
 
     def handle_post_node_expansion(self):
         try:
             data = self.parse_post_data()
-            params = json.loads(data.get("params"))
-            selector_dict = params["selector"]
-            graph = params.get("graph")
+            session = self._resolve_session(data)
+            if session is None:
+                self.do_error_response("Invalid or missing session", status=403)
+                return
             request_data = data.get("request")
 
             self.do_data_response(execute_node_expansion(
-                selector_dict=selector_dict,
-                graph=graph,
+                selector_dict=session.selector,
+                graph=session.graph,
                 request=request_data
             ))
         except Exception as e:
             self.do_error_response(e)
             return
 
+    def do_OPTIONS(self):
+        allowed_origin = self._get_allowed_origin()
+        if not allowed_origin:
+            self.send_response(403)
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", allowed_origin)
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers", f"Content-Type, {_TOKEN_HEADER}"
+        )
+        self.end_headers()
+
     def do_GET(self):
+        if not self._is_authenticated():
+            self.do_error_response("Unauthorized", status=401)
+            return
         if self.path == GraphServer.endpoints["get_ping"]:
             self.handle_get_ping()
         else:
-            super().do_GET()
+            self.do_error_response("Not found", status=404)
 
     def do_POST(self):
+        if not self._is_authenticated():
+            self.do_error_response("Unauthorized", status=401)
+            return
         if self.path == GraphServer.endpoints["post_ping"]:
             self.handle_post_ping()
         elif self.path == GraphServer.endpoints["post_query"]:
             self.handle_post_query()
         elif self.path == GraphServer.endpoints["post_node_expansion"]:
             self.handle_post_node_expansion()
+        else:
+            self.do_error_response("Not found", status=404)
 
 atexit.register(GraphServer.stop_server)
