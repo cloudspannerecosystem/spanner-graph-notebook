@@ -15,10 +15,66 @@
 """Magic class for our visualization"""
 
 import base64
-import uuid
+import json
 import os
+import re
+from typing import Any
+import uuid
 
 from jinja2 import Template
+
+_LEGACY_TEMPLATE_ESCAPE_RE = re.compile(r'\\([\\"])')
+
+
+def _normalize_legacy_escaped_params(params: str) -> str:
+    """Normalizes params strings pre-escaped for legacy backtick literals.
+
+    Older callers (such as bigquery-magics) pre-escape backslashes and double
+    quotes in a JSON string before passing it to generate_visualization_html.
+    If params is not already valid JSON and unescaping those legacy sequences
+    produces valid JSON, return the unescaped JSON string.
+    """
+    if not isinstance(params, str) or not params:
+        return params
+
+    try:
+        json.loads(params)
+        return params
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    stripped = _LEGACY_TEMPLATE_ESCAPE_RE.sub("", params)
+    if "\\" in stripped or '"' in stripped:
+        return params
+
+    unescaped = _LEGACY_TEMPLATE_ESCAPE_RE.sub(r"\1", params)
+    try:
+        json.loads(unescaped)
+        return unescaped
+    except (json.JSONDecodeError, TypeError):
+        return params
+
+
+def _escape_js_template_literal(value: Any) -> str:
+    """Escapes a value for safe interpolation inside a JS template literal in <script>.
+
+    Escapes backslashes, template-literal delimiters/substitutions (backtick and `$`),
+    HTML script-breakout characters (`<` and `>`), and JS line terminators (`\r`,
+    U+2028, U+2029) using standard JS character/Unicode escapes.
+    """
+    if value is None:
+        return ""
+    text = str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace("`", "\\u0060")
+        .replace("$", "\\u0024")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\r", "\\r")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 def _load_file(path: list[str]) -> str:
         file_path = os.path.sep.join(path)
@@ -73,15 +129,18 @@ def generate_visualization_html(query: str, port: int, params: str, token: str =
         # Create a Jinja2 template
         template = Template(template_content)
 
+        cell_id = uuid.uuid4().hex  # Prevent html/js selector collisions between cells
+        normalized_params = _normalize_legacy_escaped_params(params)
+
         # Render the template with the graph data and JavaScript content
         html_content = template.render(
             graph_background_image=graph_background_image,
             bundled_js_code=bundled_js_code,  # Pass the actual JS code instead of the path
-            query=query,
-            params=params,
-            port=port,
-            token=token,
-            id=uuid.uuid4().hex # Prevent html/js selector collisions between cells
+            query=_escape_js_template_literal(query),
+            params=_escape_js_template_literal(normalized_params),
+            port=_escape_js_template_literal("" if port is None else str(port)),
+            token=_escape_js_template_literal(token),
+            id=cell_id,
         )
 
         return html_content

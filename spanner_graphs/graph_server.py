@@ -14,8 +14,11 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import hmac
 import http.server
+import math
+import re
 import secrets
 import socketserver
 import json
@@ -35,6 +38,36 @@ from spanner_graphs.database import DatabaseSelector, SpannerQueryResult, Spanne
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _TOKEN_HEADER = "X-Graph-Server-Token"
 _MAX_SESSIONS = 256
+_UNQUOTED_GQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_OR_NUMERIC_LITERAL_RE = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$"
+)
+
+
+def _escape_gql_chars(value: str, quote_char: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+        .replace("\0", "\\x00")
+    )
+    return escaped.replace(quote_char, f"\\{quote_char}")
+
+
+def _quote_gql_identifier(identifier: str) -> str:
+    if not isinstance(identifier, str) or not identifier:
+        raise ValueError("GQL identifier must be a non-empty string")
+    if _UNQUOTED_GQL_IDENT_RE.fullmatch(identifier):
+        return identifier
+    return f"`{_escape_gql_chars(identifier, '`')}`"
+
+
+def _quote_gql_string(value: str, delimiter: str = "'''") -> str:
+    if not isinstance(value, str):
+        raise ValueError("GQL string value must be a string")
+    return f"{delimiter}{_escape_gql_chars(value, delimiter[0])}{delimiter}"
 
 
 @dataclass(frozen=True)
@@ -125,11 +158,22 @@ def is_valid_property_type(property_type: str) -> bool:
     return True
 
 def validate_node_expansion_request(data) -> (list[NodePropertyForDataExploration], EdgeDirection):
+    if not isinstance(data, dict):
+        raise ValueError("Request must be a JSON object")
+
     required_fields = ["uid", "node_labels", "direction"]
     missing_fields = [field for field in required_fields if data.get(field) is None]
 
     if missing_fields:
         raise ValueError(f"Missing required fields: {', '.join(missing_fields)}")
+
+    uid = data.get("uid")
+    if not isinstance(uid, str) or not uid:
+        raise ValueError("uid must be a non-empty string")
+
+    edge_label = data.get("edge_label")
+    if edge_label is not None and not isinstance(edge_label, str):
+        raise ValueError("edge_label must be a string")
 
     node_labels = data.get("node_labels")
     node_properties = data.get("node_properties", [])
@@ -139,8 +183,8 @@ def validate_node_expansion_request(data) -> (list[NodePropertyForDataExploratio
         raise ValueError("node_labels must be an array")
 
     for label in node_labels:
-        if not isinstance(label, str):
-            raise ValueError("Each node label must be a string")
+        if not isinstance(label, str) or not label:
+            raise ValueError("Each node label must be a non-empty string")
 
     # Validate node_properties
     if not isinstance(node_properties, list):
@@ -154,29 +198,88 @@ def validate_node_expansion_request(data) -> (list[NodePropertyForDataExploratio
         if not all(field in prop for field in ["key", "value", "type"]):
             raise ValueError(f"Property at index {idx} is missing required fields (key, value, type)")
 
+        key = prop["key"]
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"Property key at index {idx} must be a non-empty string")
+
         try:
-            prop_type_str = prop["type"]
-            if isinstance(prop_type_str, str):
-                # This must be True. If not, an execption would be thrown.
-                assert(is_valid_property_type(prop_type_str))
+            prop_type_raw = prop["type"]
+            if isinstance(prop_type_raw, str):
+                # This must be True. If not, an exception would be thrown.
+                assert(is_valid_property_type(prop_type_raw))
+                prop_type_str = prop_type_raw.upper()
 
                 value = prop["value"]
-                if prop_type_str in ('INT64', 'NUMERIC'):
-                    if not (isinstance(value, int) or (isinstance(value, str) and value.isdigit())):
-                        raise ValueError(f"Property '{prop['key']}' value must be a number for type {prop_type_str}")
+                canonical_value: Union[str, int, float, bool]
+                if prop_type_str == 'INT64':
+                    if isinstance(value, bool):
+                        raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                    if isinstance(value, int):
+                        canonical_value = str(value)
+                    elif isinstance(value, str) and _INT_LITERAL_RE.fullmatch(value):
+                        canonical_value = str(int(value))
+                    else:
+                        raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                elif prop_type_str == 'NUMERIC':
+                    if isinstance(value, bool):
+                        raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                    if isinstance(value, str):
+                        if not _FLOAT_OR_NUMERIC_LITERAL_RE.fullmatch(value):
+                            raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                        try:
+                            if not Decimal(value).is_finite():
+                                raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                        except InvalidOperation:
+                            raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                        canonical_value = value
+                    elif isinstance(value, (int, float, Decimal)):
+                        try:
+                            if not Decimal(str(value)).is_finite():
+                                raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                        except InvalidOperation:
+                            raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
+                        canonical_value = str(value)
+                    else:
+                        raise ValueError(f"Property '{key}' value must be a number for type {prop_type_str}")
                 elif prop_type_str in ('FLOAT32', 'FLOAT64'):
-                    try:
-                        float(value)
-                    except (ValueError, TypeError):
+                    if isinstance(value, bool):
+                        raise ValueError(f"Property '{key}' value must be a valid float for type {prop_type_str}")
+                    if isinstance(value, str):
+                        if not _FLOAT_OR_NUMERIC_LITERAL_RE.fullmatch(value):
+                            raise ValueError(
+                                f"Property '{key}' value must be a valid float for type {prop_type_str}")
+                        try:
+                            parsed_float = float(value)
+                        except (ValueError, TypeError):
+                            raise ValueError(
+                                f"Property '{key}' value must be a valid float for type {prop_type_str}")
+                        if not math.isfinite(parsed_float):
+                            raise ValueError(
+                                f"Property '{key}' value must be a valid float for type {prop_type_str}")
+                        canonical_value = value
+                    elif isinstance(value, (int, float)):
+                        if not math.isfinite(float(value)):
+                            raise ValueError(
+                                f"Property '{key}' value must be a valid float for type {prop_type_str}")
+                        canonical_value = str(value)
+                    else:
                         raise ValueError(
-                            f"Property '{prop['key']}' value must be a valid float for type {prop_type_str}")
+                            f"Property '{key}' value must be a valid float for type {prop_type_str}")
                 elif prop_type_str == 'BOOL':
-                    if not isinstance(value, bool) and not (isinstance(value, str) and value.lower() in ["true", "false"]):
-                        raise ValueError(f"Property '{prop['key']}' value must be a boolean for type {prop_type_str}")
+                    if isinstance(value, bool):
+                        canonical_value = "true" if value else "false"
+                    elif isinstance(value, str) and value.lower() in ("true", "false"):
+                        canonical_value = value.lower()
+                    else:
+                        raise ValueError(f"Property '{key}' value must be a boolean for type {prop_type_str}")
+                else:
+                    if not isinstance(value, (str, int, float, bool)):
+                        raise ValueError(f"Property '{key}' value must be a scalar for type {prop_type_str}")
+                    canonical_value = str(value)
 
                 validated_properties.append(NodePropertyForDataExploration(
-                    key=prop["key"],
-                    value=prop["value"],
+                    key=key,
+                    value=canonical_value,
                     type_str=prop_type_str
                 ))
             else:
@@ -204,6 +307,8 @@ def execute_node_expansion(
     Returns:
         dict: A dictionary containing the query response with nodes and edges.
     """
+    if not isinstance(graph, str) or not graph.strip():
+        raise ValueError("Graph name must be a non-empty string")
 
     node_properties, direction = validate_node_expansion_request(request)
 
@@ -211,7 +316,9 @@ def execute_node_expansion(
     node_labels = request.get("node_labels")
     edge_label = request.get("edge_label")
 
-    edge = "e" if not edge_label else f"e:{edge_label}"
+    graph_ident = _quote_gql_identifier(graph)
+    uid_literal = _quote_gql_string(uid, '"')
+    edge = "e" if not edge_label else f"e:{_quote_gql_identifier(edge_label)}"
 
     # Build the path pattern based on direction
     path_pattern = (
@@ -222,20 +329,22 @@ def execute_node_expansion(
 
     node_label_str = ""
     if node_labels and len(node_labels) > 0:
-        node_label_str = f": {' & '.join(node_labels)}"
+        quoted_labels = [_quote_gql_identifier(label) for label in node_labels]
+        node_label_str = f": {' & '.join(quoted_labels)}"
 
     node_property_strings: list[str] = []
     for node_property in node_properties:
+        key_ident = _quote_gql_identifier(node_property.key)
         value_str: str
         if node_property.type_str in ('INT64', 'NUMERIC', 'FLOAT32', 'FLOAT64', 'BOOL'):
-            value_str = node_property.value
+            value_str = str(node_property.value)
         else:
-            value_str = f"\'''{node_property.value}\'''"
-        node_property_strings.append(f"n.{node_property.key}={value_str}")
+            value_str = _quote_gql_string(str(node_property.value), "'''")
+        node_property_strings.append(f"n.{key_ident}={value_str}")
 
     query = f"""
-        GRAPH {graph}
-        LET uid = "{uid}"
+        GRAPH {graph_ident}
+        LET uid = {uid_literal}
         MATCH (n{node_label_str})
         WHERE {' and '.join(node_property_strings)} {'and' if node_property_strings else ''} STRING(TO_JSON(n).identifier) = uid
         RETURN n

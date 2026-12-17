@@ -1216,7 +1216,7 @@ class GraphVisualization {
             color = this.store.getColorForNode(element);
         }
         let content = `
-            <div class="graph-element-tooltip" style="background-color: ${color}">
+            <div class="graph-element-tooltip" style="background-color: ${this.sanitize(color)}">
                 <div><strong>${this.sanitize(element.getLabels())}</strong></div>`;
 
         if (element.properties) {
@@ -1229,7 +1229,7 @@ class GraphVisualization {
             } else {
                 for (const key of element.key_property_names) {
                     if (element.properties.hasOwnProperty(key)) {
-                        content += `<div>${key}: ${this.sanitize(element.properties[key])}</div>`
+                        content += `<div>${this.sanitize(key)}: ${this.sanitize(element.properties[key])}</div>`
                     }
                 }
             }

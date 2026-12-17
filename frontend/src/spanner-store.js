@@ -710,7 +710,8 @@ class GraphStore {
             edgeOption.className = 'context-menu-item node-expand-edge';
             edgeOption.dataset.direction = direction;
             edgeOption.dataset.label = label;
-            edgeOption.innerHTML = `${directionSvg} ${label}`;
+            edgeOption.innerHTML = directionSvg;
+            edgeOption.appendChild(document.createTextNode(` ${label}`));
             menu.appendChild(edgeOption);
         });
 

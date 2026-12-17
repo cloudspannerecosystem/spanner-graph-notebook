@@ -1006,5 +1006,46 @@ describe('GraphStore', () => {
                 expect.any(Object)
             );
         });
+
+        test('createNodeExpansionMenu escapes HTML in schema edge labels', () => {
+            const xssLabel = '<img src=x onerror=alert(1)>';
+            const schemaData = {
+                nodeTables: [
+                    {
+                        name: 'Person',
+                        labelNames: ['Person'],
+                        propertyDefinitions: []
+                    }
+                ],
+                edgeTables: [
+                    {
+                        name: 'MaliciousEdge',
+                        labelNames: [xssLabel],
+                        sourceNodeTable: { nodeTableName: 'Person' },
+                        destinationNodeTable: { nodeTableName: 'Person' },
+                        propertyDefinitions: []
+                    }
+                ],
+                propertyDeclarations: []
+            };
+
+            const config = new GraphConfig({
+                nodesData: [{ identifier: 'n1', labels: ['Person'], properties: {} }],
+                edgesData: [],
+                colorScheme: GraphConfig.ColorScheme.LABEL,
+                rowsData: [],
+                schemaData
+            });
+
+            const store = new GraphStore(config);
+            const node = config.nodes['n1'];
+            const menu = store.createNodeExpansionMenu(node, jest.fn());
+
+            expect(menu.querySelector('img')).toBeNull();
+            const items = Array.from(menu.querySelectorAll('.node-expand-edge')) as HTMLElement[];
+            const edgeItem = items.find(el => el.dataset.label === xssLabel);
+            expect(edgeItem).toBeDefined();
+            expect(edgeItem!.textContent).toContain(xssLabel);
+        });
     });
 });
