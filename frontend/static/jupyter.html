@@ -26,6 +26,8 @@ limitations under the License.
 
 <script>
     (() => {
+        // All interpolated values below are escaped by _escape_js_template_literal()
+        // in spanner_graphs/graph_visualization.py for JS template literals inside <script>.
         new SpannerApp(
             {
                 id: `{{ id }}`,
@@ -37,4 +39,4 @@ limitations under the License.
             }
         );
     })()
-</script> 
+</script>

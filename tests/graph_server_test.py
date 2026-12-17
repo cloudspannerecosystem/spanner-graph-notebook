@@ -152,6 +152,129 @@ class TestPropertyTypeHandling(unittest.TestCase):
         self.assertIn(expected_pattern, where_line,
             "Property value should be quoted when string type is provided")
 
+    @patch('spanner_graphs.graph_server.execute_query')
+    def test_node_expansion_escapes_malicious_inputs(self, mock_execute_query):
+        """Test that GQL identifiers and string literals are escaped against injection."""
+        mock_execute_query.return_value = {"response": {"nodes": [], "edges": []}}
+        selector_dict = {
+            "env": str(SpannerEnv.MOCK),
+        }
+
+        request = {
+            "uid": 'uid" OR TRUE -- \\end',
+            "node_labels": ["Person` ) RETURN n //", "Valid_Label"],
+            "edge_label": "KNOWS`]-(d) RETURN 1 //",
+            "node_properties": [
+                {"key": "name` = 1 OR 1=1 --", "value": "''' OR TRUE --\\", "type": "STRING"},
+                {"key": "escaped_triple", "value": "a\\'''b", "type": "STRING"},
+                {"key": "age", "value": "42", "type": "int64"},
+                {"key": "score", "value": "-1.5e2", "type": "float64"},
+                {"key": "balance", "value": "99.95", "type": "numeric"},
+                {"key": "active", "value": True, "type": "bool"},
+            ],
+            "direction": "OUTGOING",
+        }
+
+        execute_node_expansion(
+            selector_dict=selector_dict,
+            graph="FinGraph` MATCH (x) //",
+            request=request,
+        )
+
+        query = mock_execute_query.call_args[0][1]
+        self.assertIn("GRAPH `FinGraph\\` MATCH (x) //`", query)
+        self.assertIn('LET uid = "uid\\" OR TRUE -- \\\\end"', query)
+        self.assertIn("MATCH (n: `Person\\` ) RETURN n //` & Valid_Label)", query)
+        self.assertIn("MATCH (n)-[e:`KNOWS\\`]-(d) RETURN 1 //`]->(d)", query)
+        self.assertIn("n.`name\\` = 1 OR 1=1 --`='''\\'\\'\\' OR TRUE --\\\\'''", query)
+        self.assertIn("n.escaped_triple='''a\\\\\\'\\'\\'b'''", query)
+        self.assertIn("n.age=42", query)
+        self.assertIn("n.score=-1.5e2", query)
+        self.assertIn("n.balance=99.95", query)
+        self.assertIn("n.active=true", query)
+
+    def test_node_expansion_rejects_invalid_numeric_and_structural_inputs(self):
+        """Test strict validation for numeric, boolean, and identifier fields."""
+        selector_dict = {"env": str(SpannerEnv.MOCK)}
+        invalid_requests = [
+            {
+                "uid": 123,
+                "node_labels": ["Person"],
+                "node_properties": [],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "edge_label": 123,
+                "node_properties": [],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "", "value": "1", "type": "INT64"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "count", "value": True, "type": "INT64"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "count", "value": True, "type": "int64"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "amount", "value": True, "type": "NUMERIC"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "score", "value": "nan", "type": "FLOAT64"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "score", "value": "inf", "type": "float32"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "amount", "value": "NaN", "type": "numeric"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "score", "value": float("inf"), "type": "FLOAT64"}],
+                "direction": "OUTGOING",
+            },
+            {
+                "uid": "u1",
+                "node_labels": ["Person"],
+                "node_properties": [{"key": "flag", "value": "1 OR 1=1", "type": "bool"}],
+                "direction": "OUTGOING",
+            },
+        ]
+
+        for bad_request in invalid_requests:
+            with self.subTest(bad_request=bad_request):
+                with self.assertRaises(ValueError):
+                    execute_node_expansion(
+                        selector_dict=selector_dict,
+                        graph="FinGraph",
+                        request=bad_request,
+                    )
+
 
 class TestDictToSelector(unittest.TestCase):
     def test_dict_to_selector_omni(self):
